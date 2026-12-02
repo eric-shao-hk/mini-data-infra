@@ -1,0 +1,273 @@
+#+title: miniLakebase · 名字、時間、連線（branch-guide 之後）
+#+filetags: :mini-data-infra:miniLakebase:control-plane:
+#+date: 2026-12-01
+
+* 這份指引只回答一個問題
+> 一個「分支」要成為一個*產品*，還缺什麼？
+
+** 前置（2026-12-01 修訂：先做 miniPostgres）
+這份指引假設 miniPostgres 已經給了三個東西，否則 L2 只是語法上成立：
+
+| 前置                 | 為什麼 L2 需要它                                         |
+|---------------------+--------------------------------------------------------|
+| commit record       | 「T 時刻」必須是一個*一致點*；否則分支會切在寫了一半的狀態      |
+| LSN / commit seq    | reflog 的 =Seq= 不是發明的計數器，是 commit 在 log 裡的位置 |
+| =BufferPoolManager= | =Compute= 的「快取，不是真相」才有實體；否則 Compute 只是空殼 |
+
+一句話：*RefLog 不是新發明，它就是 commit log 加上時間索引。*
+所以順序是 miniPostgres → miniNeon（=objectPageStore=）→ miniLakebase（控制平面），
+接縫是 =PageStore=，見 [[file:~/Documents/NewBluePrint/57-mini-data-infra/notes.org][notes]]。
+
+miniNeon 的 branch-guide 回答了「分支為什麼是 O(1)」——那是*儲存*問題。
+但使用者不會說「給我一個 timeline 的第 17 個 seq」，他會說：
+
+#+begin_example
+postgresql://...@ep-cool-name.dev.lakebase.cloud:5432/mydb
+#+end_example
+
+一個*名字*，連到一個*資料庫*，看到一個*時間點*的狀態，而且沒人用的時候不花錢。
+這三件事——名字、時間、連線——就是 miniLakebase 的全部。
+
+* 先分清三個 mini 不重複
+| mini         | 復現的機制                                   | 一句話                            |
+|--------------+--------------------------------------------+----------------------------------|
+| miniNeon     | 不可變物件 + manifest chain + CoW            | *分支為什麼不複製資料*              |
+| miniLakebase | 名字 → 版本 → 頁的解析；歷史窗口；compute 無狀態 | *分支為什麼是一個可連線的產品*        |
+| miniSmithDB  | object storage + LSM segments + metastore  | *agent trace 為什麼需要另一個資料層* |
+
+miniLakebase *不是*「再做一次分支」。它把 branch-guide 的 `Ref` 從
+「一個 branch 指向一個 seq」升級成「一個 branch 有一條*帶時間的* seq 歷史」，
+再加一層 compute/endpoint 的解析。沒有這層，分支只是一個 API；有了這層，分支才是一個資料庫。
+
+* 判模：三層，各自回答一個問題
+| 層      | 回答什麼              | 我們的型別                                     | 拿掉它會怎樣                   |
+|---------+----------------------+----------------------------------------------+------------------------------|
+| Storage | 資料存在哪、哪個版本    | =ObjectHash=、=Manifest=、=Overlay=           | 沒有舊版本，分支與 PITR 都不成立 |
+| Control | 這個名字指向哪個版本    | =Branch=、=Compute=、=Endpoint=、=Connection= | 資料還在，但沒人知道該連去哪裡    |
+| Policy  | 能回到多久以前、何時回收 | =Retention=、=Ttl=、=gc=                      | 功能都在，但成本失控或歷史無聲消失 |
+
+一句話：*Storage 給版本，Control 給名字，Policy 給期限。*
+
+** 邊界：這在區分什麼
+- 「分支」≠「備份」。備份是*另一份資料*；分支是*同一份資料的另一個指標*。
+- 「歷史窗口」≠「備份保留期」。窗口外的資料可能還在（因為還被引用），
+  只是*不能再從那個時間點開分支*。一個是位址問題，一個是成本問題。
+- 「compute 停了」≠「資料沒了」。compute 只有快取；停機丟的是 buffer pool，不是頁。
+- 「唯讀副本」≠「複製一份」。副本是*同一條 timeline 上釘住的一個 seq*，所以它會落後。
+
+** 反例（先想清楚這個，型別才不會寫歪）
+如果 PITR 需要「持續複製資料」，那分支就永遠是 O(資料量)，
+branch-guide 的整個結論就白做了。
+正確的模型是：時間點查詢 = *在 reflog 裡找一個 seq*，然後走同一條 manifest chain。
+所以 miniLakebase 真正要新增的儲存結構只有一個：*seq 對時間的索引*。
+
+* 目標架構
+#+begin_example
+                client
+                  │  connect(EndpointId, DatabaseName)
+                  ▼
+            ┌──────────────┐
+            │  Endpoint    │  host:port, pooled?
+            └──────┬───────┘
+                   │ 1 endpoint → 1 compute
+            ┌──────▼───────┐
+            │  Compute     │  Primary | Replica
+            │  buffer pool │  ← 快取，不是真相
+            └──────┬───────┘
+                   │ resolve: branch → timeline, time → seq
+            ┌──────▼───────┐
+            │  Branch      │  name + policy (ttl, retention)
+            └──────┬───────┘
+                   │ timeline
+            ┌──────▼───────┐
+            │  RefLog      │  [(seq, timestamp)]
+            └──────┬───────┘
+                   │ manifest chain（miniNeon 已做）
+            ┌──────▼───────┐
+            │  objects/    │  不可變、內容定址
+            └──────────────┘
+#+end_example
+
+上面四格是 miniLakebase，下面兩格是 miniNeon。*中間那條 resolve 就是全部的魔法*。
+
+* 型別：產品層（名字照 Lakebase）
+#+begin_src haskell
+newtype ProjectId    = ProjectId Text
+newtype BranchName   = BranchName Text
+newtype DatabaseName = DatabaseName Text
+newtype ComputeId    = ComputeId Int
+newtype EndpointId   = EndpointId Text
+newtype Seq          = Seq Word64
+newtype Timestamp    = Timestamp UTCTime
+
+-- 歷史窗口：Free 6h、付費 1d 起，可到 7/30 天
+newtype Retention = Retention NominalDiffTime
+
+data Branch = Branch
+  { branchName      :: BranchName
+  , branchTimeline  :: TimelineId        -- 指向儲存層
+  , branchParent    :: Maybe BranchName
+  , branchCreatedAt :: Timestamp
+  , branchTtl       :: Maybe NominalDiffTime
+  }
+
+data ComputeRole  = Primary | Replica
+data ComputeState = Stopped | Starting | Active | Suspended
+
+data Compute = Compute
+  { computeId     :: ComputeId
+  , computeBranch :: BranchName
+  , computeRole   :: ComputeRole
+  , computeState  :: ComputeState
+  , computePin    :: Maybe Seq      -- Replica：釘住哪個 seq
+  , computePool   :: BufferPoolManager  -- 快取；停了就丟
+  }
+
+data Endpoint = Endpoint
+  { endpointId      :: EndpointId
+  , endpointCompute :: ComputeId
+  , endpointHost    :: Text
+  , endpointPort    :: Int
+  , endpointPooled  :: Bool
+  }
+
+-- connect 的產物：名字已經被解析掉了
+data Connection = Connection
+  { connTimeline :: TimelineId
+  , connSeq      :: Seq
+  , connDatabase :: DatabaseName
+  , connWritable :: Bool
+  }
+#+end_src
+
+** 為什麼 =Connection= 要長這樣
+連線成功之後，*名字就不見了*。剩下的只有「哪條 timeline、哪個 seq、哪個資料庫、能不能寫」。
+之後的 =readPage= / =writePage= 完全不需要知道 branch 叫什麼、endpoint 叫什麼。
+這就是控制平面與資料平面的分界；也是為什麼 compute 可以隨時換掉。
+
+** 命名衝突怎麼處理
+branch-guide 在儲存層用了 =BranchId=。到了產品層，=Branch= 已經被佔用，
+所以儲存層改名 =TimelineId=（Neon 的儲存單位本來就叫 timeline）。
+不想改的話，在 Lakebase 模組寫 =type TimelineId = BranchId= 也可以，但對外解釋會變難。
+
+* 型別：儲存層要補的一個東西
+#+begin_src haskell
+data Commit = Commit
+  { commitSeq :: Seq
+  , commitAt  :: Timestamp
+  }
+
+refLog :: TimelineId -> IO [Commit]              -- 由舊到新
+seqAt  :: TimelineId -> Timestamp -> IO (Maybe Seq)  -- 最後一個 <= T
+#+end_src
+
+就是這兩個函數。=seqAt= 用二分搜尋；找不到就是「超出歷史窗口」。
+branch-guide 已經要求保留 =refs/<branch>/<seq>= 的歷史，這裡只是把它*索引起來*並*加上時間*。
+
+* 簽名（形狀對就行，實作自己寫）
+#+begin_src haskell
+createBranchAt :: Project -> BranchName -> BranchName -> Timestamp -> IO Branch
+connect        :: Project -> EndpointId -> DatabaseName -> IO Connection
+readPage       :: Connection -> PageId -> IO ByteString
+writePage      :: Connection -> PageId -> ByteString -> IO ()
+restore        :: Project -> BranchName -> Timestamp -> IO Branch
+dropBranch     :: Project -> BranchName -> IO ()
+gc             :: Project -> Timestamp -> IO [ObjectHash]   -- dry-run 先做
+#+end_src
+
+* 不變量（先寫測試，再寫實作）
+| #  | 不變量                           | 測試形狀                                                 | 這一條在證明什麼                          |
+|----+---------------------------------+---------------------------------------------------------+----------------------------------------|
+| L1 | 停掉的 compute 不會靜默讀到資料     | stop → connect → 必須是 =ComputeStopped= 或自動喚醒        | scale-to-zero 安全，因為 compute 只有快取 |
+| L2 | 從 T 開的分支，每一頁等於父在 T 的值 | 寫 7 → 記 T → 再寫 7 兩次 → branch at T → 讀 7            | *PITR = 選 seq，不是複製*                |
+| L3 | 窗口外的時間點不能開分支            | retention=1h，branch at now-2h → =OutsideHistoryWindow= | 窗口是政策邊界，不是儲存邊界                |
+| L4 | 出窗但仍有引用的物件，gc 不刪       | 開 dev at T → 等 T 出窗 → gc → dev 仍可讀                 | 可達性優先於時間                          |
+| L5 | 副本的 seq 不動，讀到的就不變       | replica 連上 → primary 寫 10 頁 → replica 再讀            | *zero-copy replica = 釘住 seq*          |
+| L6 | 同一分支只能有一個 Primary         | 開第二個 Primary → =MultiplePrimaries=                   | 寫入路徑唯一，manifest 才不會分叉          |
+| L7 | 歷史分叉不釘住父的未來              | branch at T → 父在 T 後寫 10 頁 → gc → 那 10 頁可回收      | *child 只引用它看得到的版本*              |
+| L8 | drop 分支後，其他分支逐頁不變       | drop dev + gc → production 全頁比對                      | 回收是可達性，不是分支數                   |
+
+*核心三條：L2、L5、L7。* L4 是最容易做錯的一條（大多數人會寫成「超過 N 天就刪」）。
+
+* 實作順序（接在 branch-guide 的 I1–I5、I7、A1–A3 之後）
+| 步 | 做什麼                                              | 完成標準       |
+|----+----------------------------------------------------+---------------|
+|  1 | RefLog：=refs/<timeline>/<seq>= + =(seq,time)= 索引 | =seqAt= 找得到 |
+|  2 | =createBranchAt=：選 seq → 寫空 overlay + parent    | L2 綠         |
+|  3 | =Retention= + 窗口檢查                              | L3 綠         |
+|  4 | retention-aware =gc=（floor = now - retention）     | L4、L7、L8 綠  |
+|  5 | Compute 狀態機 + 掛 buffer pool                     | L1 綠         |
+|  6 | Endpoint registry + =connect=                      | L5、L6 綠      |
+|  7 | CLI 八條 + =connect= 的 =get/put= REPL              | 手動跑完       |
+|  8 | 英文 README + 對外三句                               | 可貼給人看      |
+
+** 停損
+必綠：*L2、L5、L7*（時間點正確、副本釘 seq、歷史不釘未來）。
+可砍（由後往前）：TTL → =restore= → schema-only branch → pooler 欄位 → L8。
+
+* 驗收命令（自己跑）
+#+begin_src sh
+cabal build
+cabal test
+cabal run mini-lakebase -- project init --retention 1h --root /tmp/mdi
+cabal run mini-lakebase -- seed    --pages 2000 --root /tmp/mdi
+cabal run mini-lakebase -- branch  dev --from production --at now --root /tmp/mdi
+cabal run mini-lakebase -- compute start dev --role primary --root /tmp/mdi
+cabal run mini-lakebase -- endpoint add dev --root /tmp/mdi        # 印 host:port
+cabal run mini-lakebase -- connect dev/mydb --root /tmp/mdi        # get/put REPL
+cabal run mini-lakebase -- branch  old --from production --at 2026-12-01T10:00 --root /tmp/mdi
+cabal run mini-lakebase -- gc      --dry-run --root /tmp/mdi
+#+end_src
+
+口頭驗收：
+1. =connect= 之後，branch 這個名字還留著嗎？為什麼不留？
+2. PITR 為什麼不需要第二份資料？
+3. 為什麼「超過保留期」不等於「可以刪」？
+4. 副本為什麼會落後？它落後的是什麼？
+5. 停掉 compute 之後，哪個東西消失了、哪個沒有？
+
+* 刻意不做
+- 不解析 SQL、不實作 Postgres wire protocol；=connect= 是內部函數，不是 socket。
+- 不做 safekeeper / pageserver / 多機；單機目錄模擬物件儲存。
+- 不做真實認證、OAuth、pooler；=Endpoint= 只留欄位。
+- 不做 LTAP 的列存轉碼；只寫一段「為什麼那是另一個系統」。
+- 不做原地倒帶（=restore= 一律開新分支）。
+- 不做同 project 內多個 database 的頁命名空間（=PageId= 仍是唯一鍵）。
+- 不聲稱兼容或替代 Lakebase / Neon。
+
+* 與真實 Lakebase 的對照（誠實版）
+| Lakebase 能力              | 真實機制                                          | 我們的 mini                              |
+|---------------------------+--------------------------------------------------+-----------------------------------------|
+| Branch                    | timeline + ref                                   | 做（核心）                                |
+| PITR                      | reflog + 時間索引                                 | 做（核心）                                |
+| History window            | 保留策略 + gc floor                               | 做（核心）                                |
+| Scale to zero             | compute 無狀態                                    | 做（狀態機 + 丟 pool）                    |
+| Zero-copy replica         | 同 timeline、釘 seq                               | 做（唯讀 =Connection=）                   |
+| Branch TTL                | 控制平面策略                                       | 做（一個欄位）                            |
+| Schema-only branch        | catalog 頁 vs data 頁                             | 不做（要先把 catalog 當頁存）              |
+| Pooler / Data API / OAuth | 控制平面                                          | 不做（只留欄位）                           |
+| LTAP 列存轉碼              | 刷盤時轉列存                                       | 不做（邊界說明）                           |
+| 頁定址                     | =(timeline, relation, block, LSN)= + version map | 我們 walk manifest chain；*這是最大的簡化* |
+
+* 已定案（2026-12-01，SK）
+** D1 · =restore= 用新分支
+=restore project name T= = 從 T 開一個新分支（預設名 =<name>-restored=<seq>=），原分支不動。
+理由：可對照、可回滾；Postgres 沒有原地倒帶（那是 Aurora Backtrack）。
+README 要寫一句：「我們沒有做倒帶，因為 Postgres 沒有。」
+被否決的方案：把現有分支的 ref 指回舊 seq——快，但當前狀態消失，且會讓 L7 的測試失去意義。
+
+** D2 · =Database= 不進頁的鍵
+=PageId= 仍是唯一鍵；=Database= 只是連線路徑的一段（=connect= 的參數、=Connection= 的欄位）。
+理由：與「已把 relation+block 收成 PageId」一致，不用改 =Overlay= 與 branch-guide 的測試。
+代價：不能在一個 project 裡開兩個同名 PageId 的資料庫；mini 不需要，寫進「刻意不做」。
+被否決的方案：鍵改成 =(DatabaseId, PageId)=（更接近 PG 的 =(dbOid, relfilenode, block)=，但要重寫既有測試）。
+
+* 出處
+- Neon 文件 "Branching"：copy-on-write clone、writes saved as a delta、history window。
+  [[https://neon.com/docs/introduction/branching]]
+- Databricks blog "What is a Lakebase?"：compute/storage 分離、秒級 branch、OLTP 與 OLAP 共用 storage。
+  [[https://www.databricks.com/blog/what-is-a-lakebase]]
+- 本地筆記：[[file:~/Documents/NewBluePrint/55-lakebase/output/postgres-delta.org][postgres-delta]]、
+  [[file:~/Documents/NewBluePrint/55-lakebase/output/neon-lens.org][neon-lens]]、
+  [[file:~/Documents/NewBluePrint/55-lakebase/output/storage-cow.org][storage-cow]]。
+- 標「推論」的句子不要在對外場合說成事實。
