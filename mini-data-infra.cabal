@@ -55,8 +55,8 @@ library
     import:           warnings
 
     -- Modules exported by the library.
-    exposed-modules:  MiniDataInfra.Types,
-                      MiniDataInfra.Page
+    exposed-modules:  MiniDataInfra.MiniPostgres.Types,
+                      MiniDataInfra.MiniPostgres.Page
 
     -- Modules included in this library but not exported.
     -- other-modules:

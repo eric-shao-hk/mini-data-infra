@@ -1,5 +1,5 @@
 {-|
-Module      : MiniDataInfra.Page
+Module      : MiniDataInfra.MiniPostgres.Page
 Description : Pages and record identifiers.
 
 The storage hierarchy:
@@ -66,12 +66,12 @@ The storage hierarchy:
 
 
 -}
-module MiniDataInfra.Page where
+module MiniDataInfra.MiniPostgres.Page where
 import Data.ByteString (ByteString)
-import MiniDataInfra.Types (PageId,SlotNum)
+import MiniDataInfra.MiniPostgres.Types (PageId, SlotNum)
 
 {-|
-A tuple's physical address: @(PageId, SlotNum)@.
+A record identifier (RID): a tuple's physical address, @(PageId, SlotNum)@.
 
 > Rid (PageId 1, SlotNum 1) ──► the tuple at offset 8096
 
