@@ -1,0 +1,75 @@
+#+title: mini-lakebase experiments
+#+filetags: :mini-data-infra:mini-lakebase:experiment:
+
+Two runnable lenses, not the miniLakebase engine.
+
+| Module | Question |
+|---|---|
+| =MiniDataInfra.MiniLakebase.ReadPath= | Given a branch (visible LSN), which =PageVersion= does =readPage= return? |
+| =MiniDataInfra.MiniLakebase.WritePath= | What does commit wait for, and when does a page version appear? |
+
+* Run
+#+begin_src sh
+cd ~/Projects/poly/mini-data-infra
+cabal run mini-lakebase-demo
+#+end_src
+
+* Read path
+#+begin_src text
+== read at different branches ==
+Right (PageVersion {versionPageId = PageId 7, versionLsn = Lsn 120, versionValue = "11 orders"})
+Right (PageVersion {versionPageId = PageId 7, versionLsn = Lsn 100, versionValue = "10 orders"})
+Left (NoVersionAtOrBefore (PageId 7) (Lsn 90))
+== zero-copy check ==
+(2,2,BranchName "dev",Lsn 100)
+#+end_src
+
+The key line:
+
+#+begin_src haskell
+M.lookupLE (pageId, visibleLsn branch) store
+#+end_src
+
+It finds the latest version of the same =PageId= at or before the
+branch's visible LSN. It never reads the future.
+
+The zero-copy check: creating a =Branch= adds no =PageVersion=.
+The store size stays =2=.
+
+* Write path
+#+begin_src text
+== WAL append ==
+WalRecord {walLsn = Lsn 100, walPageId = PageId 7, walValue = "11 orders"}
+Lsn 101
+== commit with 1/3 acks ==
+Left NoQuorum
+== commit with 2/3 acks ==
+Right (Lsn 100)
+== materialize ==
+(1,2)
+== read after materialize ==
+Right (PageVersion {versionPageId = PageId 7, versionLsn = Lsn 100, versionValue = "11 orders"})
+Right (PageVersion {versionPageId = PageId 7, versionLsn = Lsn 90, versionValue = "10 orders"})
+#+end_src
+
+What it shows:
+
+- commit only needs the WAL quorum (2 of 3);
+- commit returns before the page object exists;
+- materialization adds a new =PageVersion=;
+- branch at LSN 100 sees the new version;
+- branch at LSN 99 still sees the old version.
+
+* What these do not model
+- real networking or Paxos;
+- pageserver reconstruction from WAL (the write lens only tracks
+  materialized page objects);
+- branch overlays / parent chain;
+- history window / garbage collection;
+- Parquet.
+
+* Next step
+When miniLakebase starts, promote the types and invariants into
+=MiniDataInfra.MiniLakebase.*= and replace the =Map= with the real
+=PageStore= + =RefLog=. Do not put these experiments in the library
+before the =PageStore= seam is settled.
