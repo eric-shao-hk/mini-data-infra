@@ -3,4 +3,3 @@ dist-newstyle/
 cabal.project.local
 *.hi
 *.o
-/knowledge-snippets/

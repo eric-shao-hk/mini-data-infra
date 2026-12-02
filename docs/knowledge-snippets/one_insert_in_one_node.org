@@ -1,0 +1,9 @@
+#+title: One Insert In One Node
+* A `single node engine` handles one `INSERT` in seven moves:
+1. Take a transaction id and a snapshot (what this transaction is allowed to see).
+2. Write the new tuple into a page in the buffer pool. The page is now dirty, but not on disk. [Eric: Can you expalin the buffer pool and page?]
+3. Emit a WAL record (which page changed, the new contents, the LSN) and append it to the WAL buffer.
+4. On commit: flush the WAL and fsync. This instant is the commit. [Eric: What do you mean flush?]
+5. Return OK to the client.
+6. Dirty data pages are written back later by the background writer or a checkpoint. This can happen long after OK.
+7. After a crash: redo commited WAL records from the last checkpoint forward; discard uncommited ones.

@@ -1,0 +1,94 @@
+#+title: Postgres
+* user space / kernel / system call
+These three words feel abstract because they describe a boundary, not a thing. Once you see the boundary, write() and fsync() stop being magic.
+** The boundary
+A CPU can run code at different privilege levels. On x86-64:
+- Kernel mode (ring 0): full privilege. Can touch devices, page tables, any memory.
+- User mode (ring 3): restricted. Cannot touch devices or other processes' memory.
+User space = the memory and execution context where your programs run, in user mode.
+Kernel space = the memory and execution context where the kernel runs, in kernel mode.
+Both are in RAM. The difference is privilege and address space, not physical location.
+The kernel is the program that owns the hardware: it schedules processes, manages memory, runs filesystems and device drivers, and enforces isolation. For our topic, one sentence is enough: the kernel owns the disk and the page cache.
+** What a system call is
+A system call is the controlled door from user mode into kernel mode. Your program cannot write to a disk directly; it asks the kernel to do it.
++-------------------------------+          +-------------------------------+
+| user space                    |          | kernel space                  |
+|                               |          |                               |
+| your Haskell program          |          | page cache                    |
+| buffer pool (your pages)      |          | filesystem, disk driver       |
+|                               |          |                               |
+| write(fd, buf, n)  -----------+--syscall--> copy buf into page cache     |
+| fsync(fd)          -----------+--syscall--> flush cache to the device    |
++-------------------------------+          +-------------------------------+
+Mechanically, the CPU executes a special instruction (on x86-64, syscall), which:
+1. switches to kernel mode,
+2. jumps to a fixed kernel entry point,
+3. passes a syscall number plus arguments (file descriptor, buffer address, length),
+4. returns to user mode with a result code.
+The kernel validates every argument. That is why a buggy program cannot overwrite another process's memory or write to a raw disk block.
+Two clarifications that prevent common mistakes:
+- A syscall is not an ordinary function call. It is a controlled trap into the kernel. libc wraps it so it looks like a function (write, fsync, open).
+- printf, fflush, buffered file I/O are library functions, not syscalls. They may eventually call write().
+** Why this matters for miniPostgres
+You now have two caches with two owners:
+|-----------------------------------+--------------------------+------------+---------------------------------|
+| Cache                             | Lives in                 | Managed by | Knows about                     |
+|-----------------------------------+--------------------------+------------+---------------------------------|
+| Buffer pool (slots holding pages) | your process, user space | your code  | dirty pages, pinning, WAL order |
+| Kernel page cache                 | kernel space             | kernel     | files, not transactions         |
+|-----------------------------------+--------------------------+------------+---------------------------------|
+So the full write path is:
+your page
+  │ write()  ← syscall: copy into kernel page cache
+  ▼
+kernel page cache
+  │ fsync()  ← syscall: ask device to persist, wait
+  ▼
+disk
+write() returning means “the kernel has the bytes”. fsync() returning means “the device says it has them”. That is the whole distinction, and it is exactly why the commit rule is flush the WAL, not write the WAL.
+** What a page table is
+It is a data structure that translates virtual addresses → physical addresses, one page at a time, with permission bits (read/write/execute, user/kernel).
+- The MMU (memory management unit, in the CPU) walks the table on every memory access that misses the TLB.
+- The kernel builds and updates the tables; user programs cannot touch them.
+- Each process has its own address space, so each has its own page table (x86-64: the root is pointed to by the CR3 register; ARM64: TTBR0/TTBR1).
+- Modern CPUs use multi-level tables (4–5 levels on x86-64) so you don’t need one giant flat table.
+** The trap: three different “pages”
+You are now holding three words that look alike:
+|--------------------------+--------------------+--------------------------+---------------------------------------------|
+| Term                     | Size               | Owner                    | Purpose                                     |
+|--------------------------+--------------------+--------------------------+---------------------------------------------|
+| OS page (virtual memory) | typically 4 kB     | kernel + MMU             | address translation, protection             |
+| Page table               | a tree of entries  | kernel builds, MMU reads | maps virtual pages to physical frames       |
+| DB page                  | 8 kB in PostgreSQL | your database code       | unit of storage I/O and buffer-pool caching |
+|--------------------------+--------------------+--------------------------+---------------------------------------------|
+They share a word, not a mechanism. Your Page type is the third one. The kernel’s page tables are invisible to your program.
+** Why it matters for miniPostgres
+- Directly: it doesn’t. You never build page tables; the kernel does that for your process.
+- Indirectly: it explains two things.
+  1. Your buffer pool is just ordinary process memory. The kernel may swap it out; a database that cares about latency may pin memory (mlock) or manage its own cache — which is exactly why PostgreSQL has shared_buffers instead of trusting the OS cache alone.
+  2. “Memory address” and “disk address” are different spaces. A PageId is a disk address; a slot index is an in-memory address. That is why the two are separate newtypes in the Haskell design.
+** Swap vs write vs flush
+|-----------------------+-----------------------------------+---------------------------------------+------------------------+--------------------------------------------------------|
+| Action                | Who starts it                     | What moves                            | Where it goes          | Survives power loss?                                   |
+|-----------------------+-----------------------------------+---------------------------------------+------------------------+--------------------------------------------------------|
+| swap out              | the kernel, under memory pressure | an anonymous memory page (heap/stack) | swap area              | No — it is memory management, not a durability promise |
+| write()               | your program                      | file bytes                            | kernel page cache      | No                                                     |
+| flush (write + fsync) | your program                      | file bytes                            | disk; waits for device | Yes (modulo hardware lying)                            |
+|-----------------------+-----------------------------------+---------------------------------------+------------------------+--------------------------------------------------------|
+** standard DBMS stack
+Query Planning
+   ↓ produces a plan
+Operator Execution
+   ↓ asks for tuples
+Access Methods          (heap scan, indexes)
+   ↓ asks for pages
+Buffer Pool Manager
+   ↓ reads/writes a page
+Disk Manager
+
+File Storage, Page Layout, Tuple Layout are three design concerns at the storage layer, not three sequential layers:
+| Concern      | Question it answers                                                                   |
+|--------------+---------------------------------------------------------------------------------------|
+| File storage | How are pages organized into files? (heap file, page directory)                       |
+| Page layout  | How are bytes organized inside one page? (header, slot array, free space, tuples)     |
+| Tuple layout | How are bytes organized inside one tuple? (fixed/variable-length fields, null bitmap) |
